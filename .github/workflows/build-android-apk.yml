@@ -147,10 +147,12 @@ jobs:
           if [ -z "${APK:-}" ] || [ ! -f "$APK" ]; then
             APK=$(ls android/app/build/outputs/apk/*/*.apk | head -1)
           fi
-          VARIANT=$(basename "$(dirname "$(dirname "$APK")")")
+          # outputs/<variant>/<name>.apk -> variant is the immediate parent dir
+          VARIANT=$(basename "$(dirname "$APK")")
+          ABI="arm64-v8a"   # keep in sync with ORG_GRADLE_PROJECT_reactNativeArchitectures
           SHA=$(git rev-parse --short HEAD)
           TAG="ci-$SHA"
-          ASSET="FocusFlow-$VARIANT-arm64-v8a-$SHA.apk"
+          ASSET="FocusFlow-$VARIANT-$ABI-$SHA.apk"
           cp "$APK" "$ASSET"
 
           NOTES="Automated build from \`$(git rev-parse --abbrev-ref HEAD || echo HEAD)@\`$SHA\` (${{ github.event_name }}).\n\n**Install:** download the \`.apk\`, open it on your Android phone, and allow installs from this source. Requires Android 8.0+ (arm64).\n\n**Note:** this release build is signed with the debug keystore (no keystore secret is configured), so it is fine for sideloading but cannot be uploaded to Google Play. If you previously installed a differently signed build, uninstall it first.\n\n**Supabase:** cloud sync is only enabled when \`EXPO_PUBLIC_SUPABASE_URL\` and \`EXPO_PUBLIC_SUPABASE_ANON_KEY\` repository secrets were set for this run — check the build log."
@@ -159,7 +161,7 @@ jobs:
             gh release upload "$TAG" "$ASSET" --clobber
           else
             gh release create "$TAG" "$ASSET" \
-              --title "FocusFlow CI build ($VARIANT) $SHA" \
+              --title "FocusFlow $VARIANT build $SHA" \
               --notes "$(printf '%b' "$NOTES")" \
               --latest
           fi
