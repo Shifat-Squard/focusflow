@@ -4,6 +4,8 @@ import * as Haptics from 'expo-haptics';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useTimerStore } from '@/store/useTimerStore';
 import { SoundService } from '@/services/SoundService';
+import { notifyPhaseComplete } from '@/services/NotificationService';
+import type { TimerMode } from '@/types';
 
 /**
  * useTimerEngine
@@ -104,7 +106,10 @@ export function useTimerEngine() {
     }
   }, [status, mode, ambientSoundEnabled, ambientSoundType]);
 
-  // Phase completion haptic when status transitions to 'completed'.
+  // Phase completion feedback when status transitions to 'completed'.
+  // NOTE: completePhase() has already advanced `mode` to the *next* phase by the
+  // time this runs, so `mode` here is "what's next" — which is exactly what the
+  // haptic + background notification should describe.
   useEffect(() => {
     const prev = prevStatusRef.current;
     prevStatusRef.current = status;
@@ -142,11 +147,16 @@ export function useTimerEngine() {
   };
 }
 
-async function fireCompletionFeedback(_completedMode: string) {
+async function fireCompletionFeedback(nextMode: TimerMode) {
   try {
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
   } catch {
     // Fallback for environments without haptics support.
     Vibration.vibrate([0, 250, 100, 250]);
   }
+
+  // Haptics are invisible once the app is backgrounded, which is the common case
+  // for a phase that ends during a break. This was defined but never wired up, so
+  // backgrounded sessions silently rolled into the next phase.
+  await notifyPhaseComplete(nextMode);
 }

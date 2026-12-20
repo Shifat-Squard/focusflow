@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
@@ -29,9 +31,15 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
 class FloatingTimerModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
 
+    /** Non-null while the user is on the overlay-permission settings screen. */
+    private var pendingPermissionPromise: Promise? = null
+
     companion object {
         const val NAME = "FloatingTimer"
         private const val REQ_OVERLAY_PERMISSION = 5467
+
+        /** Upper bound on how long we wait for the settings screen to come back. */
+        private const val PERMISSION_TIMEOUT_MS = 120_000L
 
         // Event names — must match src/native/FloatingTimer.ts
         const val EVENT_PLAY_PAUSE = "FloatingTimer:onPlayPause"
@@ -92,18 +100,46 @@ class FloatingTimerModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    /**
+     * Resolves with the REAL grant state, not with "the settings screen opened".
+     *
+     * The previous implementation resolved `true` as soon as the intent launched.
+     * The JS layer treated that as "granted", enabled the floating timer, and the
+     * overlay sync path then called show() -> requestPermission() again on the next
+     * store tick, bouncing the user back to Android Settings forever.
+     *
+     * ACTION_MANAGE_OVERLAY_PERMISSION has no dialog, so we launch it for a result
+     * and re-read Settings.canDrawOverlays() when the user comes back. A timeout
+     * covers OEM settings screens that never return a result.
+     */
     @ReactMethod
     fun requestOverlayPermission(promise: Promise) {
+        if (canDrawOverlays()) {
+            promise.resolve(true)
+            return
+        }
+
+        // A prompt is already on screen (or pending): never launch a second one.
+        if (pendingPermissionPromise != null) {
+            promise.resolve(false)
+            return
+        }
+
         val activity: Activity? = reactContext.currentActivity
         if (activity == null) {
             promise.reject("NO_ACTIVITY", "No current activity to request overlay permission from.")
             return
         }
 
-        if (canDrawOverlays()) {
-            promise.resolve(true)
-            return
+        pendingPermissionPromise = promise
+        try {
+            reactContext.addActivityEventListener(activityEventListener)
+        } catch (_: Exception) {
         }
+
+        // Safety net: resolve from the actual setting if no activity result arrives.
+        mainHandler.removeCallbacks(permissionTimeoutRunnable)
+        mainHandler.postDelayed(permissionTimeoutRunnable, PERMISSION_TIMEOUT_MS)
 
         try {
             // ACTION_MANAGE_OVERLAY_PERMISSION takes the user to the system
@@ -113,22 +149,64 @@ class FloatingTimerModule(private val reactContext: ReactApplicationContext) :
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:${reactContext.packageName}")
             )
-            activity.startActivity(intent)
-
-            // We cannot get an synchronous result from this settings screen.
-            // The JS side re-checks on AppState 'active' (see FloatingTimerPermissionCard).
-            // Resolve true to indicate the settings screen was opened successfully.
-            promise.resolve(true)
+            activity.startActivityForResult(intent, REQ_OVERLAY_PERMISSION)
         } catch (e: Exception) {
             // Fallback: open the generic overlay settings list.
             try {
                 val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
-                activity.startActivity(fallback)
-                promise.resolve(true)
-            } catch (e2: Exception) {
-                promise.reject("OVERLAY_PERMISSION_REQUEST_FAILED", e2)
+                activity.startActivityForResult(fallback, REQ_OVERLAY_PERMISSION)
+            } catch (_: Exception) {
+                // Neither intent could be launched: report "not granted" rather than
+                // leaving the JS promise hanging or claiming a false success.
+                // finishPermissionRequest() also emits onPermissionResult{granted:false}.
+                finishPermissionRequest()
             }
         }
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val permissionTimeoutRunnable = Runnable {
+        if (pendingPermissionPromise != null) {
+            finishPermissionRequest()
+        }
+    }
+
+    private val activityEventListener = object : ActivityEventListener {
+        override fun onActivityResult(
+            activity: Activity?,
+            requestCode: Int,
+            resultCode: Int,
+            data: Intent?
+        ) {
+            if (requestCode != REQ_OVERLAY_PERMISSION) return
+            // The settings screen gives us no usable resultCode for this
+            // permission; the truth is always re-read from Settings.canDrawOverlays.
+            finishPermissionRequest()
+        }
+
+        override fun onNewIntent(intent: Intent?) {
+            // Returning to a single-instance MainActivity is another signal that the
+            // user left the settings screen.
+            if (pendingPermissionPromise != null) finishPermissionRequest()
+        }
+    }
+
+    private fun finishPermissionRequest() {
+        val promise = pendingPermissionPromise ?: return
+        pendingPermissionPromise = null
+        try {
+            reactContext.removeActivityEventListener(activityEventListener)
+        } catch (_: Exception) {
+        }
+        mainHandler.removeCallbacks(permissionTimeoutRunnable)
+
+        val granted = canDrawOverlays()
+        promise.resolve(granted)
+        // Notify JS so the permission card can react even if it unmounted/remounted.
+        sendEvent(EVENT_PERMISSION_RESULT, Arguments.createMap().apply {
+            putBoolean("granted", granted)
+        })
     }
 
     private fun canDrawOverlays(): Boolean {

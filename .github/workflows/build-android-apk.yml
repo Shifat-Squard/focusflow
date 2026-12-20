@@ -13,16 +13,29 @@ on:
         options:
           - release
           - debug
+      publish_release:
+        description: "Attach the APK to a public GitHub Release (permanent download link)"
+        required: false
+        default: true
+        type: boolean
 
 env:
   EXPO_NO_TELEMETRY: "1"
   EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
   EXPO_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
 
+# Never queue two builds of the same branch back to back.
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Needed only for the optional "Publish APK to GitHub Release" step.
+    permissions:
+      contents: write
 
     steps:
       - name: Check out repository
@@ -42,14 +55,41 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Report Supabase secret presence
+        # Never prints the values — only whether they are set, so a cloud-sync
+        # build can be distinguished from an offline-only one in the log.
+        run: |
+          if [ -n "${EXPO_PUBLIC_SUPABASE_URL:-}" ]; then
+            echo "EXPO_PUBLIC_SUPABASE_URL: set"
+          else
+            echo "EXPO_PUBLIC_SUPABASE_URL: MISSING -> APK will be offline-only"
+          fi
+          if [ -n "${EXPO_PUBLIC_SUPABASE_ANON_KEY:-}" ]; then
+            echo "EXPO_PUBLIC_SUPABASE_ANON_KEY: set"
+          else
+            echo "EXPO_PUBLIC_SUPABASE_ANON_KEY: MISSING -> APK will be offline-only"
+          fi
+
       - name: Install npm dependencies
-        run: npm install --legacy-peer-deps
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: TypeScript typecheck
         run: npm run typecheck
 
       - name: Generate Android project (Expo prebuild)
         run: npx expo prebuild --clean --platform android --no-install
+
+      - name: Verify floating-timer sources were injected
+        # Guards the config plugin: if these are missing the overlay silently
+        # disappears from the build and nobody notices until it is shipped.
+        run: |
+          test -f android/app/src/main/java/com/focusflow/overlay/FloatingTimerService.kt
+          test -f android/app/src/main/java/com/focusflow/overlay/FloatingTimerModule.kt
+          test -f android/app/src/main/java/com/focusflow/overlay/FloatingTimerPackage.kt
+          test -f android/app/src/main/res/layout/floating_timer.xml
+          grep -q "FloatingTimerPackage" android/app/src/main/java/com/focusflow/app/MainApplication.kt
+          grep -q "com.focusflow.overlay.FloatingTimerService" android/app/src/main/AndroidManifest.xml
+          echo "Floating overlay wired into the native project."
 
       - name: Make gradlew executable
         run: chmod +x android/gradlew
@@ -66,6 +106,26 @@ jobs:
             ./gradlew assembleRelease --no-daemon --stacktrace
           fi
 
+      - name: Verify bundled config in the APK
+        id: verify
+        run: |
+          set -uo pipefail
+          APK=$(ls android/app/build/outputs/apk/release/*.apk 2>/dev/null | head -1)
+          [ -z "$APK" ] && APK=$(ls android/app/build/outputs/apk/debug/*.apk 2>/dev/null | head -1)
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          rm -rf /tmp/bundlecheck && mkdir -p /tmp/bundlecheck
+          unzip -o -q "$APK" "assets/index.android.bundle" -d /tmp/bundlecheck
+          BUNDLE=/tmp/bundlecheck/assets/index.android.bundle
+          if [ ! -f "$BUNDLE" ]; then
+            echo "::warning::JS bundle not found in the APK (is Metro/Hermes output where we expect?)"
+            exit 0
+          fi
+          if grep -q "supabase\.co" "$BUNDLE"; then
+            echo "✅ Supabase URL is baked into this APK — cloud sync enabled."
+          else
+            echo "::warning::No Supabase URL in the bundle. This APK runs offline-only (local timers, notes and analytics still work; sign-in and sync are disabled)."
+          fi
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
@@ -75,3 +135,36 @@ jobs:
             android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        if: ${{ inputs.publish_release != false && success() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK="${{ steps.verify.outputs.apk }}"
+          if [ -z "${APK:-}" ] || [ ! -f "$APK" ]; then
+            APK=$(ls android/app/build/outputs/apk/*/*.apk | head -1)
+          fi
+          VARIANT=$(basename "$(dirname "$(dirname "$APK")")")
+          SHA=$(git rev-parse --short HEAD)
+          TAG="ci-$SHA"
+          ASSET="FocusFlow-$VARIANT-arm64-v8a-$SHA.apk"
+          cp "$APK" "$ASSET"
+
+          NOTES="Automated build from \`$(git rev-parse --abbrev-ref HEAD || echo HEAD)@\`$SHA\` (${{ github.event_name }}).\n\n**Install:** download the \`.apk\`, open it on your Android phone, and allow installs from this source. Requires Android 8.0+ (arm64).\n\n**Note:** this release build is signed with the debug keystore (no keystore secret is configured), so it is fine for sideloading but cannot be uploaded to Google Play. If you previously installed a differently signed build, uninstall it first.\n\n**Supabase:** cloud sync is only enabled when \`EXPO_PUBLIC_SUPABASE_URL\` and \`EXPO_PUBLIC_SUPABASE_ANON_KEY\` repository secrets were set for this run — check the build log."
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --title "FocusFlow CI build ($VARIANT) $SHA" \
+              --notes "$(printf '%b' "$NOTES")" \
+              --latest
+          fi
+
+          URL=$(gh release view "$TAG" --json assets --jq ".assets[0].url")
+          echo "### ⬇️ APK download"
+          echo "direct: $URL"
+          echo "latest: https://github.com/${{ github.repository }}/releases/latest"

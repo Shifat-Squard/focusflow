@@ -20,6 +20,8 @@ interface AuthState {
     displayName?: string,
   ) => Promise<{ ok: boolean; needsConfirmation?: boolean; error?: string }>;
   signOut: () => Promise<void>;
+  /** Unsubscribe the auth listener (called on app teardown). */
+  dispose: () => void;
   loadProfile: (userId: string) => Promise<void>;
   updateProfile: (
     patch: Partial<Pick<UserProfile, 'displayName' | 'dailyFocusGoalMinutes'>>,
@@ -55,9 +57,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const session = data.session ?? null;
       set({ session, user: session?.user ?? null, initialized: true });
 
+      // Give the sync layer an identity. Without this it has no way to attribute
+      // queued mutations, and sign-out cannot stop it.
+      SyncService.onUserChanged(session?.user?.id ?? null);
+
       if (session?.user) {
         void get().loadProfile(session.user.id);
-        void SyncService.syncNow(session.user.id);
       }
 
       authSubscription?.unsubscribe();
@@ -71,9 +76,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           profile: nextUserId ? get().profile : null,
         });
 
+        if (nextUserId !== prevUserId) {
+          // Routes SIGNED_OUT (nextUserId === null) through the same gate, which
+          // clears the identity and cancels any pending debounced push.
+          SyncService.onUserChanged(nextUserId);
+        }
         if (nextUserId && nextUserId !== prevUserId) {
           void get().loadProfile(nextUserId);
-          void SyncService.syncNow(nextUserId);
+        }
+        if (!nextUserId) {
+          set({ profile: null });
         }
       });
       authSubscription = listener.subscription;
@@ -107,8 +119,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({ session, user: session?.user ?? null, loading: false, error: null });
 
       if (session?.user) {
+        SyncService.onUserChanged(session.user.id);
         await get().loadProfile(session.user.id);
-        void SyncService.syncNow(session.user.id);
       }
       return { ok: true };
     } catch (e: any) {
@@ -150,8 +162,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
 
       set({ session, user: session.user, loading: false, error: null });
+      SyncService.onUserChanged(session.user.id);
       await get().loadProfile(session.user.id);
-      void SyncService.syncNow(session.user.id);
       return { ok: true, needsConfirmation: false };
     } catch (e: any) {
       const msg = e?.message ?? 'Account creation failed.';
@@ -170,7 +182,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       // Clear local session state even if network sign-out fails.
     } finally {
       set({ session: null, user: null, profile: null, loading: false, error: null });
+      // Release the sync identity: stops the AppState-triggered auto-sync and any
+      // in-flight debounce from pushing local edits against a dead session, and
+      // stops a later account from inheriting this one's queue.
+      SyncService.onUserChanged(null);
     }
+  },
+
+  dispose: () => {
+    authSubscription?.unsubscribe();
+    authSubscription = null;
   },
 
   loadProfile: async (userId) => {

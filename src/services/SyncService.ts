@@ -13,15 +13,30 @@ import type {
 } from '@/types';
 import { todayKey } from '@/utils/time';
 
-const QUEUE_KEY = 'focusflow-sync-queue-v1';
+// v2: every queued mutation now carries the account it belongs to (`owner`).
+// The v1 format could not, so local edits made after a sign-out (or by a second
+// account on the same phone) were flushed into whoever signed in next.
+const QUEUE_KEY = 'focusflow-sync-queue-v2';
+const LEGACY_QUEUE_KEY = 'focusflow-sync-queue-v1';
 
-type PendingMutation =
-  | { kind: 'settings'; settings: TimerSettings; queuedAt: number }
-  | { kind: 'session'; session: CompletedSessionRecord; queuedAt: number }
-  | { kind: 'note_upsert'; note: MemorizeNote; queuedAt: number }
-  | { kind: 'note_delete'; id: string; deletedAt: number; queuedAt: number }
-  | { kind: 'interruption_upsert'; event: InterruptionEvent; queuedAt: number }
-  | { kind: 'summary_upsert'; summary: SessionSummary; queuedAt: number };
+/**
+ * `owner` is the user id the mutation belongs to, or null when it was made
+ * while signed out. Unowned items are adopted by the next account that syncs —
+ * that is the offline-first promise (record now, upload on sign-in). Owned items
+ * are only ever written to their own account.
+ */
+type PendingMutation = {
+  owner: string | null;
+  kind: 'settings' | 'session' | 'note_upsert' | 'note_delete' | 'interruption_upsert' | 'summary_upsert';
+  queuedAt: number;
+} & (
+  | { kind: 'settings'; settings: TimerSettings }
+  | { kind: 'session'; session: CompletedSessionRecord }
+  | { kind: 'note_upsert'; note: MemorizeNote }
+  | { kind: 'note_delete'; id: string; deletedAt: number }
+  | { kind: 'interruption_upsert'; event: InterruptionEvent }
+  | { kind: 'summary_upsert'; summary: SessionSummary }
+);
 
 interface SyncMetaState {
   status: SyncStatus;
@@ -115,20 +130,60 @@ class SyncServiceImpl {
     }
   }
 
-  setActiveUserId(userId: string | null) {
+  /**
+   * Called by the auth layer whenever the signed-in identity changes.
+   *
+   * This is the fix for the sign-out sync leak: previously nothing ever called
+   * `setActiveUserId`, so `activeUserId` kept pointing at the account that last
+   * synced. After a sign-out the app therefore (a) still had a "current user", so
+   * every later local edit was queued and pushed against a signed-out session,
+   * and (b) left a pending debounced `syncNow(oldUserId)` timer armed.
+   */
+  onUserChanged(userId: string | null) {
+    const changed = userId !== this.activeUserId;
     this.activeUserId = userId;
+
+    // Drop any queued-up push for the previous identity.
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+
+    if (!userId) {
+      useSyncStore.getState().setMeta({
+        status: isSupabaseConfigured ? 'idle' : 'offline',
+        lastError: null,
+        pendingCount: this.queue.length,
+      });
+      return;
+    }
+    if (changed) void this.syncNow(userId);
+  }
+
+  /** @deprecated use `onUserChanged` — kept so the identity is never stale. */
+  setActiveUserId(userId: string | null) {
+    this.onUserChanged(userId);
   }
 
   private async loadQueue() {
     if (this.loaded) return;
     try {
-      const raw = await AsyncStorage.getItem(QUEUE_KEY);
+      let raw = await AsyncStorage.getItem(QUEUE_KEY);
+      let migrated = false;
+      if (!raw) {
+        // One-time upgrade from the pre-v2 format, which had no owner field.
+        // Those items are treated as unowned so they still sync, but they can be
+        // attributed to whichever account flushes them.
+        raw = await AsyncStorage.getItem(LEGACY_QUEUE_KEY);
+        migrated = true;
+      }
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          this.queue = parsed;
+          this.queue = parsed.map((m: any) => ({ owner: null, ...m }));
         }
       }
+      if (migrated) await AsyncStorage.removeItem(LEGACY_QUEUE_KEY);
     } catch {
       this.queue = [];
     } finally {
@@ -149,43 +204,61 @@ class SyncServiceImpl {
   private async enqueueFromTimerEvent(event: TimerSyncEvent, userId: string | null) {
     await this.loadQueue();
     const now = Date.now();
+    // Stamp the mutation with the identity that made it. Null = "local, unowned"
+    // and it gets adopted by the next account that syncs.
+    const owner = userId ?? this.activeUserId ?? null;
+    const owned = (m: PendingMutation) => m.owner === owner;
 
     switch (event.type) {
       case 'settings_updated':
-        // Coalesce settings mutations so only the latest snapshot is kept.
-        this.queue = this.queue.filter((m) => m.kind !== 'settings');
-        this.queue.push({ kind: 'settings', settings: event.settings, queuedAt: now });
+        // Coalesce settings mutations so only the latest snapshot is kept
+        // (per account, so another account's pending row is never dropped).
+        this.queue = this.queue.filter((m) => !(m.kind === 'settings' && owned(m)));
+        this.queue.push({ kind: 'settings', settings: event.settings, queuedAt: now, owner });
         break;
       case 'session_completed':
-        this.queue.push({ kind: 'session', session: event.session, queuedAt: now });
-        this.upsertSummaryInQueue(event.summary, now);
+        this.queue.push({ kind: 'session', session: event.session, queuedAt: now, owner });
+        this.upsertSummaryInQueue(event.summary, now, owner);
         break;
       case 'summary_updated':
-        this.upsertSummaryInQueue(event.summary, now);
+        this.upsertSummaryInQueue(event.summary, now, owner);
         break;
       case 'note_upserted':
         // Drop older pending upsert/delete for the same note.
         this.queue = this.queue.filter(
           (m) =>
+            !owned(m) ||
             !((m.kind === 'note_upsert' && m.note.id === event.note.id) ||
               (m.kind === 'note_delete' && m.id === event.note.id)),
         );
-        this.queue.push({ kind: 'note_upsert', note: event.note, queuedAt: now });
+        this.queue.push({ kind: 'note_upsert', note: event.note, queuedAt: now, owner });
         break;
       case 'note_deleted':
         this.queue = this.queue.filter(
           (m) =>
+            !owned(m) ||
             !((m.kind === 'note_upsert' && m.note.id === event.id) ||
               (m.kind === 'note_delete' && m.id === event.id)),
         );
-        this.queue.push({ kind: 'note_delete', id: event.id, deletedAt: now, queuedAt: now });
+        this.queue.push({
+          kind: 'note_delete',
+          id: event.id,
+          deletedAt: now,
+          queuedAt: now,
+          owner,
+        });
         break;
       case 'interruption_upserted':
         this.queue = this.queue.filter(
-          (m) => !(m.kind === 'interruption_upsert' && m.event.id === event.event.id),
+          (m) => !owned(m) || !(m.kind === 'interruption_upsert' && m.event.id === event.event.id),
         );
-        this.queue.push({ kind: 'interruption_upsert', event: event.event, queuedAt: now });
-        this.upsertSummaryInQueue(event.summary, now);
+        this.queue.push({
+          kind: 'interruption_upsert',
+          event: event.event,
+          queuedAt: now,
+          owner,
+        });
+        this.upsertSummaryInQueue(event.summary, now, owner);
         break;
     }
 
@@ -201,11 +274,11 @@ class SyncServiceImpl {
     }, 1200);
   }
 
-  private upsertSummaryInQueue(summary: SessionSummary, now: number) {
+  private upsertSummaryInQueue(summary: SessionSummary, now: number, owner: string | null) {
     this.queue = this.queue.filter(
-      (m) => !(m.kind === 'summary_upsert' && m.summary.date === summary.date),
+      (m) => !(m.kind === 'summary_upsert' && m.owner === owner && m.summary.date === summary.date),
     );
-    this.queue.push({ kind: 'summary_upsert', summary, queuedAt: now });
+    this.queue.push({ kind: 'summary_upsert', summary, queuedAt: now, owner });
   }
 
   async syncNow(userId?: string | null): Promise<{ ok: boolean; error?: string }> {
@@ -399,6 +472,14 @@ class SyncServiceImpl {
     const remaining: PendingMutation[] = [];
 
     for (const item of this.queue) {
+      // Guard: never write another account's queued data under this user_id.
+      // Foreign items stay in the queue; unowned (offline, pre sign-in) items are
+      // adopted by whoever is syncing now.
+      if (item.owner && item.owner !== userId) {
+        remaining.push(item);
+        continue;
+      }
+
       try {
         if (item.kind === 'settings') {
           const { error } = await supabase
@@ -476,8 +557,9 @@ class SyncServiceImpl {
           if (error) throw error;
         }
       } catch {
-        // Keep failed mutation for retry on next sync.
-        remaining.push(item);
+        // Keep failed mutation for retry on next sync. If it was unowned, adopt it
+        // now that we know which account it belongs to.
+        remaining.push(item.owner ? item : { ...item, owner: userId });
       }
     }
 
