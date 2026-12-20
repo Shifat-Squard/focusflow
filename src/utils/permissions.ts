@@ -1,4 +1,9 @@
-import { Platform, NativeModules, Linking, Alert } from 'react-native';
+import { Platform, Linking, Alert } from 'react-native';
+import {
+  checkOverlayPermission as checkOverlayPermissionNative,
+  requestOverlayPermission as requestOverlayPermissionNative,
+  isNativeModuleAvailable,
+} from '@/native/FloatingTimer';
 
 /**
  * Overlay permission helpers.
@@ -14,43 +19,54 @@ import { Platform, NativeModules, Linking, Alert } from 'react-native';
  *      PiP availability is checked at runtime (device/support).
  */
 
-const { FloatingTimer } = NativeModules as {
-  FloatingTimer?: {
-    checkOverlayPermission: () => Promise<boolean>;
-    requestOverlayPermission: () => Promise<boolean>;
-    checkPiPSupported: () => Promise<boolean>;
-  };
-};
+const NO_MODULE_MESSAGE =
+  'The floating timer needs a custom app build (it is not available in Expo Go).';
 
 export async function checkOverlayPermission(): Promise<boolean> {
-  if (Platform.OS === 'android') {
-    if (FloatingTimer?.checkOverlayPermission) {
-      return FloatingTimer.checkOverlayPermission();
-    }
-    // Fallback: assume not granted if native module isn't linked yet.
+  // Single source of truth: the bridge in src/native/FloatingTimer.ts. This used
+  // to be a second, independent NativeModules lookup, which could disagree with
+  // the service layer (stale snapshot, different iOS/Android branching).
+  if (!isNativeModuleAvailable()) return false;
+  try {
+    return await checkOverlayPermissionNative();
+  } catch {
     return false;
   }
-
-  if (Platform.OS === 'ios') {
-    if (FloatingTimer?.checkPiPSupported) {
-      return FloatingTimer.checkPiPSupported();
-    }
-    // PiP is generally supported on iOS 14+ iPhones/iPads, but we still
-    // gate on the native check so we don't promise what we can't deliver.
-    return false;
-  }
-
-  return false;
 }
 
+/**
+ * Opens the Android "Display over other apps" settings screen.
+ *
+ * IMPORTANT: a `true` return means "the user was taken to Settings and the grant
+ * was confirmed". When the native module cannot report back, this returns false
+ * so callers never mistake an opened screen for a granted permission.
+ */
 export async function requestOverlayPermission(): Promise<boolean> {
-  if (Platform.OS === 'android') {
-    if (FloatingTimer?.requestOverlayPermission) {
-      return FloatingTimer.requestOverlayPermission();
+  if (Platform.OS === 'ios') {
+    // iOS PiP doesn't require a runtime permission prompt; it requires
+    // capability + user-initiated start. If unsupported, explain clearly.
+    const supported = await checkOverlayPermission();
+    if (!supported) {
+      Alert.alert(
+        'Picture-in-Picture unavailable',
+        isNativeModuleAvailable()
+          ? 'Floating timer on iOS uses Picture-in-Picture. This device or OS version does not support it. You can still use the in-app timer and Live Activity (iOS 16.1+).'
+          : NO_MODULE_MESSAGE,
+      );
     }
+    return supported;
+  }
 
-    // Manual fallback: open the overlay settings screen for this package.
-    // The native module should handle this; this is a last resort.
+  if (!isNativeModuleAvailable()) {
+    Alert.alert('Permission needed', NO_MODULE_MESSAGE);
+    return false;
+  }
+
+  let prompted = false;
+  try {
+    prompted = await requestOverlayPermissionNative();
+  } catch {
+    // Manual fallback: open the app's system settings page as a last resort.
     Alert.alert(
       'Permission needed',
       'FocusFlow needs "Display over other apps" permission to show the floating timer while you use other apps.',
@@ -59,9 +75,7 @@ export async function requestOverlayPermission(): Promise<boolean> {
         {
           text: 'Open Settings',
           onPress: () => {
-            // Opens the app's overlay-permission settings page.
-            // On most Android versions this resolves correctly.
-            Linking.openSettings();
+            void Linking.openSettings();
           },
         },
       ],
@@ -69,20 +83,10 @@ export async function requestOverlayPermission(): Promise<boolean> {
     return false;
   }
 
-  if (Platform.OS === 'ios') {
-    // iOS PiP doesn't require a runtime permission prompt; it requires
-    // capability + user-initiated start. If unsupported, explain clearly.
-    const supported = await checkOverlayPermission();
-    if (!supported) {
-      Alert.alert(
-        'Picture-in-Picture unavailable',
-        'Floating timer on iOS uses Picture-in-Picture. This device or OS version does not support it. You can still use the in-app timer and Live Activity (iOS 16.1+).',
-      );
-    }
-    return supported;
-  }
+  if (!prompted) return false;
 
-  return false;
+  // Trust only a real check after the settings round-trip.
+  return checkOverlayPermission();
 }
 
 /**

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { View, Text, StyleSheet, Pressable, Platform, AppState } from 'react-native';
 import { colors } from '@/theme/colors';
-import { checkOverlayPermission, getOverlayPermissionRationale } from '@/utils/permissions';
+import { getOverlayPermissionRationale } from '@/utils/permissions';
+import { isNativeModuleAvailable } from '@/native/FloatingTimer';
 import { FloatingTimerService } from '@/services/FloatingTimerService';
 import { useTimerStore } from '@/store/useTimerStore';
 
@@ -15,60 +16,92 @@ import { useTimerStore } from '@/store/useTimerStore';
  * - PiP is unavailable (iOS).
  *
  * Permission logic (Android):
- * 1. Check Settings.canDrawOverlays() via native module.
+ * 1. Check Settings.canDrawOverlays() via the native bridge.
  * 2. If false, show rationale + CTA.
  * 3. CTA opens ACTION_MANAGE_OVERLAY_PERMISSION for this package.
- * 4. On return to foreground, re-check permission and auto-enable.
+ * 4. On return to foreground, re-check and only then auto-enable the feature.
+ *
+ * The critical rule this card enforces: `requestOverlayPermission()` only means
+ * "the Settings screen was opened". Enabling the feature on that signal makes
+ * the overlay service re-enter the permission path on every store tick and
+ * bounce the user back to Settings forever. So the card treats the native
+ * return value as a hint and always trusts a follow-up real check instead.
  *
  * Permission logic (iOS):
  * 1. Check AVPictureInPictureController.isPictureInPictureSupported().
  * 2. If false, explain limitation and offer Live Activity fallback.
  * 3. No runtime permission prompt exists; PiP is a capability.
  */
+type CardState = 'checking' | 'granted' | 'denied' | 'prompting' | 'unavailable';
+
 export function FloatingTimerPermissionCard() {
   const floatingTimerEnabled = useTimerStore((s) => s.settings.floatingTimerEnabled);
   const updateSettings = useTimerStore((s) => s.updateSettings);
 
-  const [granted, setGranted] = useState<boolean | null>(null);
-  const [requesting, setRequesting] = useState(false);
+  const [state, setState] = useState<CardState>('checking');
+  const [hint, setHint] = useState<string | null>(null);
 
   const rationale = getOverlayPermissionRationale();
+  const nativeLinked = isNativeModuleAvailable();
 
-  const refresh = useCallback(async () => {
-    const ok = await checkOverlayPermission();
-    setGranted(ok);
+  /** Re-read the real system grant. Safe to call often (cached in the service). */
+  const refresh = useCallback(async (force = false): Promise<boolean> => {
+    if (!nativeLinked) {
+      setState('unavailable');
+      return false;
+    }
+    const ok = await FloatingTimerService.refreshPermission(force);
+    setState(ok ? 'granted' : 'denied');
     return ok;
-  }, []);
+  }, [nativeLinked]);
 
   useEffect(() => {
-    void refresh();
+    void refresh(true);
   }, [refresh]);
 
   // Re-check when the user returns from the system settings screen.
   useEffect(() => {
-    const sub = AppState.addEventListener('change', async (state) => {
-      if (state === 'active') {
-        const ok = await refresh();
-        if (ok && floatingTimerEnabled) {
-          // Permission just granted — sync the overlay.
-          void FloatingTimerService.sync();
-        }
+    if (!floatingTimerEnabled) return;
+    const sub = AppState.addEventListener('change', async (next) => {
+      if (next !== 'active') return;
+      const ok = await FloatingTimerService.refreshPermission(true);
+      // Both this handler and handleRequest() end with a forced native check, so
+      // whichever lands last writes the same truthful value. Never trust the
+      // "Settings screen opened" signal here — that was the card-state bug.
+      setState(ok ? 'granted' : 'denied');
+      if (ok) {
+        setHint(null);
+        void FloatingTimerService.sync();
       }
     });
     return () => sub.remove();
-  }, [refresh, floatingTimerEnabled]);
+  }, [floatingTimerEnabled]);
 
   const handleRequest = async () => {
-    setRequesting(true);
+    if (!nativeLinked) {
+      setState('unavailable');
+      return;
+    }
+    setHint(null);
+    setState('prompting');
     try {
-      const ok = await FloatingTimerService.ensurePermission();
-      setGranted(ok);
+      const ok = await FloatingTimerService.promptPermission();
       if (ok) {
-        updateSettings({ floatingTimerEnabled: true });
+        setState('granted');
+        // Only turn the feature on once the grant is confirmed for real.
+        if (!useTimerStore.getState().settings.floatingTimerEnabled) {
+          updateSettings({ floatingTimerEnabled: true });
+        }
         void FloatingTimerService.sync();
+      } else {
+        setState('denied');
+        if (Platform.OS === 'android') {
+          setHint('Still not allowed. Open Android Settings and turn on “Display over other apps” for FocusFlow, then return here.');
+        }
       }
-    } finally {
-      setRequesting(false);
+    } catch {
+      setState('denied');
+      setHint('Could not open Android Settings. Search for “Display over other apps” in Settings and enable it for FocusFlow.');
     }
   };
 
@@ -76,10 +109,31 @@ export function FloatingTimerPermissionCard() {
     updateSettings({ floatingTimerEnabled: false });
   };
 
-  // Don't show if permission is granted or we haven't checked yet.
-  if (granted === null || granted === true) return null;
+  const handleRetry = () => {
+    void refresh(true);
+  };
+
   // Don't show if the user hasn't enabled the feature.
   if (!floatingTimerEnabled) return null;
+  // Don't show while checking, once granted, or when the module can't be linked.
+  if (state === 'checking' || state === 'granted') return null;
+
+  if (state === 'unavailable') {
+    return (
+      <View style={styles.card}>
+        <Text style={styles.title}>{rationale.title}</Text>
+        <Text style={styles.body}>
+          The floating timer needs a custom app build — it isn&apos;t available in Expo Go. The
+          in-app timer still works exactly as expected.
+        </Text>
+        <Pressable style={styles.secondaryBtn} onPress={handleDismiss} accessibilityRole="button">
+          <Text style={styles.secondaryBtnText}>Dismiss</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  const prompting = state === 'prompting';
 
   return (
     <View style={styles.card}>
@@ -97,16 +151,18 @@ export function FloatingTimerPermissionCard() {
 
       <Text style={styles.body}>{rationale.body}</Text>
 
+      {hint ? <Text style={styles.hint}>{hint}</Text> : null}
+
       <View style={styles.actions}>
         <Pressable
-          style={[styles.primaryBtn, requesting && styles.primaryBtnDisabled]}
+          style={[styles.primaryBtn, prompting && styles.primaryBtnDisabled]}
           onPress={handleRequest}
-          disabled={requesting}
+          disabled={prompting}
           accessibilityRole="button"
           accessibilityLabel={rationale.cta}
         >
           <Text style={styles.primaryBtnText}>
-            {requesting ? 'Opening settings…' : rationale.cta}
+            {prompting ? 'Waiting for permission…' : rationale.cta}
           </Text>
         </Pressable>
 
@@ -117,7 +173,11 @@ export function FloatingTimerPermissionCard() {
 
       {Platform.OS === 'android' && (
         <Text style={styles.footnote}>
-          You'll be taken to Android Settings. Toggle "Allow display over other apps" for FocusFlow, then come back.
+          You&apos;ll be taken to Android Settings. Toggle &quot;Allow display over other apps&quot;
+          for FocusFlow, then come back.{'\n'}Already allowed?{' '}
+          <Text style={styles.link} onPress={handleRetry}>
+            Re-check
+          </Text>
         </Text>
       )}
     </View>
@@ -149,7 +209,7 @@ const styles = StyleSheet.create({
   },
   iconBadgeText: {
     color: colors.accent,
-    fontSize: 18,
+    fontSize: 20,
     fontWeight: '700',
   },
   headerText: {
@@ -170,6 +230,12 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     marginBottom: 16,
+  },
+  hint: {
+    color: colors.warning,
+    fontSize: 13,
+    lineHeight: 18,
+    marginBottom: 14,
   },
   actions: {
     flexDirection: 'row',
@@ -204,5 +270,9 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
     marginTop: 14,
+  },
+  link: {
+    color: colors.accent,
+    fontWeight: '700',
   },
 });

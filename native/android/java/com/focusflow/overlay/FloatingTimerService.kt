@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.graphics.Point
+import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.os.IBinder
 import android.view.*
@@ -214,10 +215,25 @@ class FloatingTimerService : Service() {
         // Tint by mode.
         val accent = modeColor(mode)
         modeText.setTextColor(accent)
-        dot.background?.setTint(if (isRunning) accent else 0xFF6B7280.toInt())
+        dot.background?.mutate()?.setTint(if (isRunning) accent else 0xFF6B7280.toInt())
 
-        // Progress tint (API 21+)
-        progress.progressDrawable?.setTint(accent)
+        // Progress ring tint.
+        //
+        // `progressDrawable` for this ProgressBar is a LayerDrawable from
+        // drawable/progress_ring.xml with two items: the translucent track
+        // (@android:id/background) and the arc (@android:id/progress). Calling
+        // setTint() on the whole LayerDrawable tints BOTH layers, so the track is
+        // repainted in the accent color and the bubble looks like a full ring at
+        // any progress value. Tint only the progress layer, and mutate() so the
+        // shared constant-state drawable from resources is not altered globally.
+        val drawable = progress.progressDrawable
+        if (drawable is LayerDrawable) {
+            drawable.findDrawableByLayerId(android.R.id.progress)
+                ?.mutate()
+                ?.setTint(accent)
+        } else {
+            drawable?.mutate()?.setTint(accent)
+        }
 
         // Subtle alpha change when paused.
         container.alpha = if (isRunning) 0.92f else 0.78f

@@ -8,7 +8,10 @@ import { AppNavigator } from '@/navigation/AppNavigator';
 import { FloatingTimerWidget } from '@/components/FloatingTimer';
 import { FloatingTimerService } from '@/services/FloatingTimerService';
 import { SyncService } from '@/services/SyncService';
-import { configureAndroidChannel } from '@/services/NotificationService';
+import {
+  configureAndroidChannel,
+  requestNotificationPermission,
+} from '@/services/NotificationService';
 import { useTimerStore } from '@/store/useTimerStore';
 import { useAuthStore } from '@/store/useAuthStore';
 
@@ -36,9 +39,19 @@ export default function App() {
       void useAuthStore.getState().initialize();
     });
 
+    // Ask for POST_NOTIFICATIONS once, while foregrounded and idle, so a phase
+    // that ends in the background can still notify. Doing it at the phase
+    // boundary instead means the prompt either silently fails or interrupts the
+    // user mid-break.
+    const t = setTimeout(() => {
+      void requestNotificationPermission();
+    }, 1500);
+
     return () => {
+      clearTimeout(t);
       FloatingTimerService.teardown();
       SyncService.teardown();
+      useAuthStore.getState().dispose();
     };
   }, []);
 
