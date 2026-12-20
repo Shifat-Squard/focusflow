@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Circular determinate progress ring for the floating timer.
+  Used by floating_timer.xml's ProgressBar.
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Track -->
+    <item android:id="@android:id/background">
+        <shape
+            android:shape="ring"
+            android:innerRadiusRatio="2.6"
+            android:thicknessRatio="18"
+            android:useLevel="false">
+            <solid android:color="#26FFFFFF" />
+        </shape>
+    </item>
+
+    <!-- Progress -->
+    <item android:id="@android:id/progress">
+        <rotate
+            android:fromDegrees="0"
+            android:toDegrees="360"
+            android:pivotX="50%"
+            android:pivotY="50%">
+            <shape
+                android:shape="ring"
+                android:innerRadiusRatio="2.6"
+                android:thicknessRatio="18"
+                android:useLevel="true">
+                <solid android:color="#B8FF5C" />
+                <corners android:radius="8dp" />
+            </shape>
+        </rotate>
+    </item>
+</layer-list>
