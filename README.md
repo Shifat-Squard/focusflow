@@ -13,13 +13,17 @@ Focus & active-recall timer built with **Expo (React Native 0.79)**, **TypeScrip
 - **Low-Power Optimizations**: Eliminated per-second full-screen re-renders, throttled `AsyncStorage` writes (with immediate background flush), fixed overlay permission looping, and paused idle animations in background.
 - **Supabase Auth & Offline-First Sync**: Works 100% locally without an account; queues edits and syncs when signed in.
 
-## Download / Build APK
+## Download
 
-1. Open the [**Actions** tab](https://github.com/Shifat-Squard/focusflow/actions) → **Build Android APK**.
-2. Open the latest green run on `main` and download **`FocusFlow-android-apk`** from **Artifacts**.
-3. Unzip and install the `.apk` on your Android phone (`arm64-v8a`).
+- **[Download FocusFlow v2.0.0 APK (Direct)](https://github.com/Shifat-Squard/focusflow/releases/download/v2.0.0/FocusFlow-v2.0.0.apk)** *(Android `arm64-v8a`, ~36 MB)*
+- [All Releases & Release Notes](https://github.com/Shifat-Squard/focusflow/releases/tag/v2.0.0)
 
-*(Optional Supabase sync: add `EXPO_PUBLIC_SUPABASE_URL` and `EXPO_PUBLIC_SUPABASE_ANON_KEY` in **Settings → Secrets and variables → Actions**, and run [`supabase/migrations/20261220000000_init_focusflow.sql`](supabase/migrations/20261220000000_init_focusflow.sql) in Supabase SQL Editor.)*
+Install the downloaded `.apk` directly on your Android phone (no Metro server or unzipping required).
+
+## Build from Source (GitHub Actions)
+
+1. Optional Supabase sync: add `EXPO_PUBLIC_SUPABASE_URL` and `EXPO_PUBLIC_SUPABASE_ANON_KEY` in **Settings → Secrets and variables → Actions**, and run [`supabase/migrations/20261220000000_init_focusflow.sql`](supabase/migrations/20261220000000_init_focusflow.sql) in Supabase SQL Editor.
+2. Push to `main` or open [**Actions**](https://github.com/Shifat-Squard/focusflow/actions) → **Build Android APK** → **Run workflow**.
 
 ## Local Development
 
