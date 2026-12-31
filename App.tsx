@@ -4,8 +4,9 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { colors } from '@/theme/colors';
-import { AppNavigator } from '@/navigation/AppNavigator';
+import { AppNavigator, navigationRef } from '@/navigation/AppNavigator';
 import { FloatingTimerWidget } from '@/components/FloatingTimer';
+import { LaunchLogoIntro } from '@/components/LaunchLogoIntro';
 import { FloatingTimerService } from '@/services/FloatingTimerService';
 import { SyncService } from '@/services/SyncService';
 import { configureAndroidChannel } from '@/services/NotificationService';
@@ -46,6 +47,12 @@ export default function App() {
   // The system overlay (Android) / PiP (iOS) handles visibility outside the app.
   const showInAppWidget = floatingTimerEnabled && (status === 'running' || status === 'paused');
 
+  const handleFloatingLogoPress = () => {
+    if (navigationRef.isReady()) {
+      navigationRef.navigate('Dashboard');
+    }
+  };
+
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
@@ -53,6 +60,7 @@ export default function App() {
           <StatusBar style="light" backgroundColor={colors.bg} />
           <AppNavigator />
           <FloatingTimerWidget visible={showInAppWidget} />
+          <LaunchLogoIntro onLogoPress={handleFloatingLogoPress} />
         </View>
       </SafeAreaProvider>
     </GestureHandlerRootView>

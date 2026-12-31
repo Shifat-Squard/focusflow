@@ -21,14 +21,12 @@ import { SoundService } from '@/services/SoundService';
 export function useTimerEngine() {
   const status = useTimerStore((s) => s.status);
   const mode = useTimerStore((s) => s.mode);
-  const timeRemaining = useTimerStore((s) => s.timeRemaining);
   const ambientSoundEnabled = useTimerStore((s) => s.settings.ambientSoundEnabled);
   const ambientSoundType = useTimerStore((s) => s.settings.ambientSoundType);
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastTickAtRef = useRef<number | null>(null);
   const prevStatusRef = useRef(status);
-  const prevModeRef = useRef(mode);
 
   const clear = useCallback(() => {
     if (intervalRef.current) {
@@ -62,7 +60,9 @@ export function useTimerEngine() {
       lastTickAtRef.current = last + steps * 1000;
 
       // Apply ticks one by one so phase-completion logic runs correctly.
-      for (let i = 0; i < steps; i++) {
+      // Cap loop iterations to guard against runaway catch-up on low-power devices.
+      const maxSteps = Math.min(steps, Math.max(1, useTimerStore.getState().timeRemaining));
+      for (let i = 0; i < maxSteps; i++) {
         if (useTimerStore.getState().status !== 'running') break;
         useTimerStore.getState().tick();
       }
@@ -84,7 +84,8 @@ export function useTimerEngine() {
       if (elapsedSeconds <= 0) return;
 
       lastTickAtRef.current = now;
-      for (let i = 0; i < elapsedSeconds; i++) {
+      const maxSteps = Math.min(elapsedSeconds, Math.max(1, s.timeRemaining));
+      for (let i = 0; i < maxSteps; i++) {
         if (useTimerStore.getState().status !== 'running') break;
         useTimerStore.getState().tick();
       }
@@ -133,11 +134,10 @@ export function useTimerEngine() {
     };
   }, []);
 
-  // Expose a small debug surface (useful in dev).
+  // Expose a small debug surface without subscribing to per-second ticks.
   return {
     status,
     mode,
-    timeRemaining,
     isRunning: status === 'running',
   };
 }

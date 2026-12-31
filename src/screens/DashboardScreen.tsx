@@ -1,11 +1,18 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   ScrollView,
   Pressable,
+  Platform,
 } from 'react-native';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from 'react-native-reanimated';
+import * as Haptics from 'expo-haptics';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { colors, modeColor } from '@/theme/colors';
 import { useTimerStore } from '@/store/useTimerStore';
@@ -24,6 +31,7 @@ import { StatCard } from '@/components/StatCard';
 import { InterruptionLog } from '@/components/InterruptionLog';
 import { MemorizePrompt } from '@/components/MemorizePrompt';
 import { FloatingTimerPermissionCard } from '@/components/FloatingTimer/FloatingTimerPermissionCard';
+import { FocusFlowHub, type HubDestination } from '@/components/FocusFlowHub';
 
 export function DashboardScreen({ navigation }: { navigation?: any }) {
   // Drive the timer tick loop.
@@ -70,6 +78,31 @@ export function DashboardScreen({ navigation }: { navigation?: any }) {
     });
   }, [settings.cyclesBeforeLongBreak, currentCycle, mode]);
 
+  const [hubOpen, setHubOpen] = useState(false);
+  const menuScale = useSharedValue(1);
+
+  const menuButtonStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: menuScale.value }],
+  }));
+
+  const handleOpenHub = useCallback(() => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setHubOpen(true);
+  }, []);
+
+  const handleCloseHub = useCallback(() => {
+    setHubOpen(false);
+  }, []);
+
+  const handleHubNavigate = useCallback(
+    (destination: HubDestination) => {
+      if (destination === 'Analytics' || destination === 'Auth' || destination === 'Account' || destination === 'About') {
+        navigation?.navigate?.(destination);
+      }
+    },
+    [navigation],
+  );
+
   const nextUpLabel = useMemo(() => {
     if (status === 'completed') return `Next: ${MODE_LABELS[mode]}`;
     if (mode === 'focus') return settings.memorizeEnabled ? 'Next: Memorize' : 'Next: Break';
@@ -86,17 +119,36 @@ export function DashboardScreen({ navigation }: { navigation?: any }) {
       >
         {/* Header */}
         <View style={styles.header}>
-          <View>
+          <View style={styles.brandBlock}>
             <Text style={styles.brand}>FocusFlow</Text>
             <Text style={styles.tagline}>Study. Recall. Rest. Repeat.</Text>
           </View>
           <View style={styles.headerRight}>
-            <View style={[styles.statusPill, { borderColor: accent + '55', backgroundColor: accent + '12' }]}>
-              <View style={[styles.statusDot, { backgroundColor: status === 'running' ? accent : colors.textMuted }]} />
-              <Text style={[styles.statusPillText, { color: accent }]}>
-                {status === 'running' ? 'Running' : status === 'paused' ? 'Paused' : status === 'completed' ? 'Done' : 'Ready'}
-              </Text>
-            </View>
+            <Animated.View style={menuButtonStyle}>
+              <Pressable
+                onPress={handleOpenHub}
+                onPressIn={() => {
+                  menuScale.value = withSpring(0.9, { damping: 14, stiffness: 320 });
+                }}
+                onPressOut={() => {
+                  menuScale.value = withSpring(1, { damping: 12, stiffness: 260 });
+                }}
+                style={styles.hubMenuBtn}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Open FocusFlow Hub menu"
+                accessibilityState={{ expanded: hubOpen }}
+              >
+                <View style={styles.menuLines}>
+                  <View style={styles.menuLine} />
+                  <View style={[styles.menuLine, styles.menuLineMid]} />
+                  <View style={styles.menuLine} />
+                </View>
+                {status === 'running' && (
+                  <View style={[styles.menuActiveDot, { backgroundColor: accent }]} />
+                )}
+              </Pressable>
+            </Animated.View>
           </View>
         </View>
 
@@ -263,6 +315,12 @@ export function DashboardScreen({ navigation }: { navigation?: any }) {
           </Text>
         </View>
       </ScrollView>
+
+      <FocusFlowHub
+        visible={hubOpen}
+        onClose={handleCloseHub}
+        onNavigate={handleHubNavigate}
+      />
     </SafeAreaView>
   );
 }
@@ -287,6 +345,9 @@ const styles = StyleSheet.create({
     marginBottom: 20,
     marginTop: 8,
   },
+  brandBlock: {
+    paddingLeft: Platform.OS === 'android' ? 54 : 0,
+  },
   brand: {
     color: colors.textPrimary,
     fontSize: 32,
@@ -301,7 +362,45 @@ const styles = StyleSheet.create({
   },
   headerRight: {
     alignItems: 'flex-end',
-    gap: 8,
+    justifyContent: 'center',
+    paddingTop: 2,
+  },
+  hubMenuBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    backgroundColor: colors.bgElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.25,
+    shadowRadius: 6,
+    elevation: 4,
+  },
+  menuLines: {
+    width: 19,
+    gap: 4.5,
+  },
+  menuLine: {
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: colors.textPrimary,
+  },
+  menuLineMid: {
+    width: 14,
+    alignSelf: 'flex-end',
+    backgroundColor: colors.accent,
+  },
+  menuActiveDot: {
+    position: 'absolute',
+    top: 7,
+    right: 7,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   statusPill: {
     flexDirection: 'row',

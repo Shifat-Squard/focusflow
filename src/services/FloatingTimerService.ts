@@ -36,6 +36,7 @@ class FloatingTimerServiceImpl {
   private appStateSubscription: { remove: () => void } | null = null;
   private overlayVisible = false;
   private lastPayloadKey = '';
+  private syncInFlight = false;
 
   init() {
     this.teardown();
@@ -63,8 +64,10 @@ class FloatingTimerServiceImpl {
     return requestOverlayPermission();
   }
 
-  async show(): Promise<boolean> {
-    const granted = await this.ensurePermission();
+  async show(allowPrompt = true): Promise<boolean> {
+    const granted = allowPrompt
+      ? await this.ensurePermission()
+      : await checkOverlayPermission();
     if (!granted) return false;
     const payload = this.buildPayload();
     const ok = await showFloatingTimer(payload);
@@ -80,34 +83,37 @@ class FloatingTimerServiceImpl {
   }
 
   async sync(): Promise<void> {
-    const state = useTimerStore.getState();
-    const { settings, status } = state;
+    if (this.syncInFlight) return;
+    this.syncInFlight = true;
+    try {
+      const state = useTimerStore.getState();
+      const { settings, status } = state;
 
-    const shouldShow =
-      settings.floatingTimerEnabled &&
-      (status === 'running' || status === 'paused') &&
-      // On Android we can show the overlay while the app is foregrounded too,
-      // but it's most valuable when backgrounded. We keep it visible in both
-      // states so the user sees it "stick" when they leave.
-      true;
+      const shouldShow =
+        settings.floatingTimerEnabled &&
+        (status === 'running' || status === 'paused');
 
-    if (!shouldShow) {
-      if (this.overlayVisible) await this.hide();
-      return;
-    }
+      if (!shouldShow) {
+        if (this.overlayVisible) await this.hide();
+        return;
+      }
 
-    const payload = this.buildPayload();
-    const key = this.payloadKey(payload);
+      const payload = this.buildPayload();
+      const key = this.payloadKey(payload);
 
-    if (!this.overlayVisible) {
-      await this.show();
-      return;
-    }
+      if (!this.overlayVisible) {
+        // Never auto-open Android Settings on every tick; only check silently.
+        await this.show(false);
+        return;
+      }
 
-    // Avoid spamming the native bridge when nothing changed.
-    if (key !== this.lastPayloadKey) {
-      await updateFloatingTimer(payload);
-      this.lastPayloadKey = key;
+      // Avoid spamming the native bridge when nothing changed.
+      if (key !== this.lastPayloadKey) {
+        await updateFloatingTimer(payload);
+        this.lastPayloadKey = key;
+      }
+    } finally {
+      this.syncInFlight = false;
     }
   }
 
@@ -201,8 +207,11 @@ class FloatingTimerServiceImpl {
 
   private registerStoreSubscription() {
     // Subscribe to store changes and push updates to the native overlay.
-    // Zustand's subscribe fires on every state change; we debounce by payload key.
-    this.storeUnsubscribe = useTimerStore.subscribe(() => {
+    // Skip work completely when the overlay is disabled/hidden and timer is idle.
+    this.storeUnsubscribe = useTimerStore.subscribe((state) => {
+      if (!this.overlayVisible && (!state.settings.floatingTimerEnabled || state.status === 'idle' || state.status === 'completed')) {
+        return;
+      }
       void this.sync();
     });
   }

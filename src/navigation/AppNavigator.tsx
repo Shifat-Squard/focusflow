@@ -1,5 +1,5 @@
 import React from 'react';
-import { NavigationContainer, DefaultTheme } from '@react-navigation/native';
+import { NavigationContainer, DefaultTheme, createNavigationContainerRef } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { colors } from '@/theme/colors';
 import { DashboardScreen } from '@/screens/DashboardScreen';
@@ -7,6 +7,7 @@ import { SessionLogScreen } from '@/screens/SessionLogScreen';
 import { AnalyticsScreen } from '@/screens/AnalyticsScreen';
 import { AccountScreen } from '@/screens/AccountScreen';
 import { AuthScreen } from '@/screens/AuthScreen';
+import { AboutScreen } from '@/screens/AboutScreen';
 
 export type RootStackParamList = {
   Dashboard: undefined;
@@ -14,7 +15,10 @@ export type RootStackParamList = {
   Analytics: undefined;
   Account: undefined;
   Auth: undefined;
+  About: undefined;
 };
+
+export const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -34,7 +38,7 @@ const navTheme = {
 
 export function AppNavigator() {
   return (
-    <NavigationContainer theme={navTheme}>
+    <NavigationContainer ref={navigationRef} theme={navTheme}>
       <Stack.Navigator
         screenOptions={{
           headerShown: false,
@@ -47,6 +51,7 @@ export function AppNavigator() {
         <Stack.Screen name="Analytics" component={AnalyticsScreen} />
         <Stack.Screen name="Account" component={AccountScreen} />
         <Stack.Screen name="Auth" component={AuthScreen} />
+        <Stack.Screen name="About" component={AboutScreen} />
       </Stack.Navigator>
     </NavigationContainer>
   );

@@ -9,6 +9,7 @@ import android.graphics.PixelFormat
 import android.graphics.Point
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.view.*
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -79,6 +80,7 @@ class FloatingTimerService : Service() {
     private var expandedView: View? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var expandedParams: WindowManager.LayoutParams? = null
+    private var snapAnimator: ValueAnimator? = null
 
     // Current state
     private var remainingSeconds: Int = 0
@@ -87,6 +89,13 @@ class FloatingTimerService : Service() {
     private var isRunning: Boolean = false
     private var cycle: Int = 1
     private var totalCycles: Int = 4
+
+    // Cached render state to minimize redundant drawable tinting / NotificationManager IPC
+    private var lastTintMode: String? = null
+    private var lastTintRunning: Boolean? = null
+    private var lastNotifUpdateMs: Long = 0L
+    private var lastNotifMode: String? = null
+    private var lastNotifRunning: Boolean? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -97,7 +106,11 @@ class FloatingTimerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_SHOW -> {
                 readPayload(intent)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -109,6 +122,9 @@ class FloatingTimerService : Service() {
                 } else {
                     startForeground(NOTIF_ID, buildNotification())
                 }
+                lastNotifUpdateMs = System.currentTimeMillis()
+                lastNotifMode = mode
+                lastNotifRunning = isRunning
                 showBubble()
                 updateBubbleUi()
             }
@@ -116,8 +132,16 @@ class FloatingTimerService : Service() {
                 readPayload(intent)
                 updateBubbleUi()
                 updateExpandedUi()
-                // Refresh notification silently (low importance ongoing).
-                updateNotification()
+                // Throttle notification updates to reduce SystemUI wakeups on low-power devices.
+                val now = System.currentTimeMillis()
+                val stateChanged = mode != lastNotifMode || isRunning != lastNotifRunning
+                val dueForRefresh = now - lastNotifUpdateMs >= 10_000L || remainingSeconds <= 5
+                if (stateChanged || dueForRefresh) {
+                    updateNotification()
+                    lastNotifUpdateMs = now
+                    lastNotifMode = mode
+                    lastNotifRunning = isRunning
+                }
             }
             ACTION_HIDE -> {
                 hideBubble()
@@ -126,7 +150,7 @@ class FloatingTimerService : Service() {
                 stopSelf()
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -155,6 +179,11 @@ class FloatingTimerService : Service() {
 
     private fun showBubble() {
         if (bubbleView != null) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
 
         val inflater = getSystemService(Context.LAYOUT_INFLATER_SERVICE) as LayoutInflater
         val view = inflater.inflate(R.layout.floating_timer, null)
@@ -176,17 +205,27 @@ class FloatingTimerService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 300
+            x = dp(12)
+            y = dp(120)
         }
 
         bubbleParams = params
         attachDragBehavior(view, params)
-        windowManager?.addView(view, params)
-        isShowing = true
+        try {
+            windowManager?.addView(view, params)
+            isShowing = true
+        } catch (_: Exception) {
+            bubbleView = null
+            bubbleParams = null
+            isShowing = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     private fun hideBubble() {
+        snapAnimator?.cancel()
+        snapAnimator = null
         bubbleView?.let {
             try { windowManager?.removeView(it) } catch (_: Exception) {}
         }
@@ -211,16 +250,16 @@ class FloatingTimerService : Service() {
         progress.max = 100
         progress.progress = pct
 
-        // Tint by mode.
-        val accent = modeColor(mode)
-        modeText.setTextColor(accent)
-        dot.background?.setTint(if (isRunning) accent else 0xFF6B7280.toInt())
-
-        // Progress tint (API 21+)
-        progress.progressDrawable?.setTint(accent)
-
-        // Subtle alpha change when paused.
-        container.alpha = if (isRunning) 0.92f else 0.78f
+        // Only re-tint drawables when mode or running state changes (saves allocations per tick).
+        if (mode != lastTintMode || isRunning != lastTintRunning) {
+            val accent = modeColor(mode)
+            modeText.setTextColor(accent)
+            dot.background?.setTint(if (isRunning) accent else 0xFF6B7280.toInt())
+            progress.progressDrawable?.setTint(accent)
+            container.alpha = if (isRunning) 0.92f else 0.78f
+            lastTintMode = mode
+            lastTintRunning = isRunning
+        }
 
         // Update accessibility.
         view.contentDescription =
@@ -234,9 +273,41 @@ class FloatingTimerService : Service() {
 
     private fun showExpanded() {
         if (expandedView != null) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            return
+        }
         val inflater = getSystemService(Context.LAYOUT_INFLATER_SERVICE) as LayoutInflater
         val view = inflater.inflate(R.layout.floating_timer_expanded, null)
         expandedView = view
+
+        // Measure so we can keep the panel fully inside the screen bounds.
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(dp(220), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val panelWidth = view.measuredWidth.takeIf { it > 0 } ?: dp(220)
+        val panelHeight = view.measuredHeight.takeIf { it > 0 } ?: dp(280)
+        val screenWidth = getScreenWidth()
+        val screenHeight = getScreenHeight()
+        val bubbleW = bubbleView?.width?.takeIf { it > 0 } ?: dp(72)
+        val bubbleH = bubbleView?.height?.takeIf { it > 0 } ?: dp(72)
+        val bp = bubbleParams
+        val bubbleX = bp?.x ?: dp(12)
+        val bubbleY = bp?.y ?: dp(120)
+
+        val margin = dp(12)
+        val gap = dp(8)
+        val desiredX = if (bubbleX + bubbleW / 2 > screenWidth / 2) {
+            bubbleX + bubbleW - panelWidth
+        } else {
+            bubbleX
+        }
+        val clampedX = desiredX.coerceIn(margin, max(margin, screenWidth - panelWidth - margin))
+
+        val belowY = bubbleY + bubbleH + gap
+        val aboveY = bubbleY - panelHeight - gap
+        val rawY = if (belowY + panelHeight <= screenHeight - dp(24)) belowY else aboveY
+        val clampedY = rawY.coerceIn(dp(48), max(dp(48), screenHeight - panelHeight - dp(24)))
 
         val layoutType =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
@@ -249,17 +320,25 @@ class FloatingTimerService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             layoutType,
-            // Focusable so taps register cleanly on the expanded panel.
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            // Non-focusable so underlying apps keep input focus, while outside taps dismiss.
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            // Position near the bubble.
-            val bp = bubbleParams
-            x = (bp?.x ?: 24)
-            y = ((bp?.y ?: 300) + 180)
+            x = clampedX
+            y = clampedY
         }
         expandedParams = params
+
+        view.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                hideExpanded()
+                true
+            } else {
+                false
+            }
+        }
 
         // Wire actions.
         view.findViewById<TextView>(R.id.btnPlayPause).setOnClickListener {
@@ -288,8 +367,13 @@ class FloatingTimerService : Service() {
             hideExpanded()
         }
 
-        windowManager?.addView(view, params)
-        updateExpandedUi()
+        try {
+            windowManager?.addView(view, params)
+            updateExpandedUi()
+        } catch (_: Exception) {
+            expandedView = null
+            expandedParams = null
+        }
     }
 
     private fun hideExpanded() {
@@ -302,9 +386,12 @@ class FloatingTimerService : Service() {
 
     private fun updateExpandedUi() {
         val view = expandedView ?: return
+        val accent = modeColor(mode)
         view.findViewById<TextView>(R.id.expandedTitle).text = modeLabel(mode)
         view.findViewById<TextView>(R.id.expandedTime).text = formatTime(remainingSeconds)
-        view.findViewById<TextView>(R.id.btnPlayPause).text = if (isRunning) "Pause" else "Resume"
+        val playPauseBtn = view.findViewById<TextView>(R.id.btnPlayPause)
+        playPauseBtn.text = if (isRunning) "Pause" else "Resume"
+        playPauseBtn.setBackgroundColor(accent)
         view.findViewById<TextView>(R.id.expandedCycle).text = "Cycle $cycle of $totalCycles"
     }
 
@@ -335,6 +422,8 @@ class FloatingTimerService : Service() {
         view.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
+                    snapAnimator = null
                     initialX = params.x
                     initialY = params.y
                     initialTouchX = event.rawX
@@ -357,7 +446,7 @@ class FloatingTimerService : Service() {
                     if (isDragging) {
                         params.x = initialX + dx.toInt()
                         params.y = initialY + dy.toInt()
-                        windowManager?.updateViewLayout(v, params)
+                        try { windowManager?.updateViewLayout(v, params) } catch (_: Exception) {}
                     }
                     true
                 }
@@ -392,22 +481,23 @@ class FloatingTimerService : Service() {
         val mid = screenWidth / 2
         val targetX = if (params.x + viewWidth / 2 < mid) dp(12) else screenWidth - viewWidth - dp(12)
 
-        val startX = params.x
-        val animator = ValueAnimator.ofInt(startX, targetX).apply {
-            duration = 180
-            addUpdateListener {
-                params.x = it.animatedValue as Int
-                try { windowManager?.updateViewLayout(view, params) } catch (_: Exception) {}
-            }
-        }
-        animator.start()
-
-        // Also clamp Y so the bubble stays on screen.
+        // Clamp Y before animating so the bubble stays safely on screen.
         val screenHeight = getScreenHeight()
         val viewHeight = view.height.takeIf { it > 0 } ?: dp(72)
         val minY = dp(48)
         val maxY = screenHeight - viewHeight - dp(48)
         params.y = min(maxY, max(minY, params.y))
+
+        snapAnimator?.cancel()
+        val startX = params.x
+        snapAnimator = ValueAnimator.ofInt(startX, targetX).apply {
+            duration = 180
+            addUpdateListener {
+                params.x = it.animatedValue as Int
+                try { windowManager?.updateViewLayout(view, params) } catch (_: Exception) {}
+            }
+            start()
+        }
     }
 
     // ---------------------------------------------------------------------

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   CompletedSessionRecord,
@@ -203,6 +204,49 @@ function clampSettings(s: TimerSettings): TimerSettings {
 const initialMode: TimerMode = 'focus';
 const initialSettings = DEFAULT_SETTINGS;
 const initialTotal = durationForMode(initialMode, initialSettings);
+
+// Coalesce AsyncStorage writes so 1s timer ticks don't serialize the full store
+// (notes, interruptions, history) to disk every second on low-power devices.
+let pendingPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingPersistName: string | null = null;
+let pendingPersistValue: string | null = null;
+
+function flushPendingPersist() {
+  if (pendingPersistTimer) {
+    clearTimeout(pendingPersistTimer);
+    pendingPersistTimer = null;
+  }
+  if (pendingPersistName !== null && pendingPersistValue !== null) {
+    const k = pendingPersistName;
+    const v = pendingPersistValue;
+    pendingPersistName = null;
+    pendingPersistValue = null;
+    void AsyncStorage.setItem(k, v).catch(() => {});
+  }
+}
+
+const throttledStorage = {
+  getItem: (name: string) => AsyncStorage.getItem(name),
+  setItem: (name: string, value: string) => {
+    pendingPersistName = name;
+    pendingPersistValue = value;
+    if (pendingPersistTimer) return;
+    pendingPersistTimer = setTimeout(flushPendingPersist, 2500);
+  },
+  removeItem: (name: string) => {
+    if (pendingPersistName === name) {
+      pendingPersistName = null;
+      pendingPersistValue = null;
+    }
+    return AsyncStorage.removeItem(name);
+  },
+};
+
+AppState.addEventListener('change', (next) => {
+  if (next === 'background' || next === 'inactive') {
+    flushPendingPersist();
+  }
+});
 
 export const useTimerStore = create<TimerState>()(
   persist(
@@ -735,7 +779,7 @@ export const useTimerStore = create<TimerState>()(
     }),
     {
       name: 'focusflow-store-v1',
-      storage: createJSONStorage(() => AsyncStorage),
+      storage: createJSONStorage(() => throttledStorage),
       // Persist everything except transient runtime flags that don't make sense across restarts.
       partialize: (state) => ({
         mode: state.mode,

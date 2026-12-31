@@ -2,14 +2,16 @@
   "expo": {
     "name": "FocusFlow",
     "slug": "focusflow",
-    "version": "1.0.0",
+    "version": "2.0.0",
+    "icon": "./assets/icons/focusflow-v2-icon.png",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "newArchEnabled": true,
-    "backgroundColor": "#0E0F12",
+    "backgroundColor": "#080412",
     "splash": {
+      "image": "./assets/icons/focusflow-v2-wordmark.png",
       "resizeMode": "contain",
-      "backgroundColor": "#0E0F12"
+      "backgroundColor": "#080412"
     },
     "ios": {
       "supportsTablet": true,
@@ -26,7 +28,8 @@
     "android": {
       "package": "com.focusflow.app",
       "adaptiveIcon": {
-        "backgroundColor": "#0E0F12"
+        "foregroundImage": "./assets/icons/focusflow-v2-icon.png",
+        "backgroundColor": "#080412"
       },
       "permissions": [
         "SYSTEM_ALERT_WINDOW",

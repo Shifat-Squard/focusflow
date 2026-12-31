@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -12,7 +12,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { colors } from '@/theme/colors';
 import { isSupabaseConfigured } from '@/lib/supabase';
 import { useAuthStore } from '@/store/useAuthStore';
+import { useTimerStore } from '@/store/useTimerStore';
 import { SyncService, useSyncStore } from '@/services/SyncService';
+import { formatDurationLabel } from '@/utils/time';
 
 export function AccountScreen({ navigation }: { navigation: any }) {
   const user = useAuthStore((s) => s.user);
@@ -25,6 +27,33 @@ export function AccountScreen({ navigation }: { navigation: any }) {
   const lastSyncedAt = useSyncStore((s) => s.lastSyncedAt);
   const pendingCount = useSyncStore((s) => s.pendingCount);
   const lastError = useSyncStore((s) => s.lastError);
+
+  const dailyHistory = useTimerStore((s) => s.dailyHistory);
+  const statsDate = useTimerStore((s) => s.statsDate);
+  const completedFocusCycles = useTimerStore((s) => s.completedFocusCycles);
+  const totalFocusSeconds = useTimerStore((s) => s.totalFocusSeconds);
+  const focusScore = useTimerStore((s) => s.focusScore);
+
+  const profileStats = useMemo(() => {
+    const historyEntries = Object.values(dailyHistory).filter((d) => d.date !== statsDate);
+    const totalSessions =
+      historyEntries.reduce((sum, d) => sum + d.completedFocusCycles, 0) +
+      Math.max(dailyHistory[statsDate]?.completedFocusCycles ?? 0, completedFocusCycles);
+    const totalSeconds =
+      historyEntries.reduce((sum, d) => sum + d.totalFocusSeconds, 0) +
+      Math.max(dailyHistory[statsDate]?.totalFocusSeconds ?? 0, totalFocusSeconds);
+    const activeDays =
+      historyEntries.filter((d) => d.completedFocusCycles > 0 || d.totalFocusSeconds > 0).length +
+      (completedFocusCycles > 0 || totalFocusSeconds > 0 ? 1 : 0);
+    return {
+      totalSessions,
+      totalSeconds,
+      activeDays,
+      todayScore: focusScore,
+    };
+  }, [completedFocusCycles, dailyHistory, focusScore, statsDate, totalFocusSeconds]);
+
+  const avatarInitial = (profile?.displayName?.trim() || user?.email || 'G')[0].toUpperCase();
 
   const [displayName, setDisplayName] = useState(profile?.displayName ?? '');
   const [goalMinutes, setGoalMinutes] = useState(String(profile?.dailyFocusGoalMinutes ?? 100));
@@ -89,10 +118,33 @@ export function AccountScreen({ navigation }: { navigation: any }) {
           <Text style={styles.backBtnText}>← Back</Text>
         </Pressable>
 
-        <Text style={styles.title}>Account & Sync</Text>
+        <Text style={styles.title}>Profile & Sync</Text>
         <Text style={styles.subtitle}>
-          Manage your Supabase cloud backup, daily focus goal, and sync status.
+          Manage your profile, productivity stats, daily focus goal, and Supabase cloud backup.
         </Text>
+
+        {/* Productivity summary (real local/synced data for both guest and signed-in users) */}
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Your progress</Text>
+          <View style={styles.statsGrid}>
+            <View style={styles.statTile}>
+              <Text style={styles.statValue}>{profileStats.totalSessions}</Text>
+              <Text style={styles.statLabel}>Sessions</Text>
+            </View>
+            <View style={styles.statTile}>
+              <Text style={styles.statValue}>{formatDurationLabel(profileStats.totalSeconds)}</Text>
+              <Text style={styles.statLabel}>Focus time</Text>
+            </View>
+            <View style={styles.statTile}>
+              <Text style={styles.statValue}>{profileStats.activeDays}</Text>
+              <Text style={styles.statLabel}>Active days</Text>
+            </View>
+            <View style={styles.statTile}>
+              <Text style={[styles.statValue, { color: colors.accent }]}>{profileStats.todayScore}</Text>
+              <Text style={styles.statLabel}>Today score</Text>
+            </View>
+          </View>
+        </View>
 
         {/* Cloud status card */}
         <View style={styles.card}>
@@ -138,7 +190,15 @@ export function AccountScreen({ navigation }: { navigation: any }) {
 
         {!user ? (
           <View style={styles.card}>
-            <Text style={styles.cardTitle}>Not signed in</Text>
+            <View style={styles.profileHeaderRow}>
+              <View style={styles.avatarCircle}>
+                <Text style={styles.avatarText}>G</Text>
+              </View>
+              <View style={styles.profileIdentity}>
+                <Text style={styles.cardTitle}>Guest profile</Text>
+                <Text style={styles.emailText}>Offline local mode</Text>
+              </View>
+            </View>
             <Text style={styles.cardBody}>
               Everything works offline right now. Sign in or create a free account to back up your
               recall notes, settings, interruptions, and focus streaks.
@@ -150,8 +210,17 @@ export function AccountScreen({ navigation }: { navigation: any }) {
         ) : (
           <>
             <View style={styles.card}>
-              <Text style={styles.cardTitle}>Profile</Text>
-              <Text style={styles.emailText}>{user.email}</Text>
+              <View style={styles.profileHeaderRow}>
+                <View style={[styles.avatarCircle, styles.avatarCircleActive]}>
+                  <Text style={[styles.avatarText, styles.avatarTextActive]}>{avatarInitial}</Text>
+                </View>
+                <View style={styles.profileIdentity}>
+                  <Text style={styles.cardTitle}>
+                    {profile?.displayName?.trim() || 'FocusFlow Member'}
+                  </Text>
+                  <Text style={styles.emailText}>{user.email}</Text>
+                </View>
+              </View>
 
               <View style={styles.field}>
                 <Text style={styles.label}>Display name</Text>
@@ -273,4 +342,62 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(248, 113, 113, 0.3)',
   },
   signOutText: { color: colors.danger, fontSize: 14, fontWeight: '700' },
+  statsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  statTile: {
+    flexGrow: 1,
+    minWidth: '45%',
+    backgroundColor: colors.bgElevated2,
+    borderRadius: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    gap: 2,
+  },
+  statValue: {
+    color: colors.textPrimary,
+    fontSize: 20,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  statLabel: {
+    color: colors.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  profileHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  avatarCircle: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: colors.bgElevated2,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  avatarCircleActive: {
+    backgroundColor: colors.accentSoft,
+    borderColor: 'rgba(184, 255, 92, 0.45)',
+  },
+  avatarText: {
+    color: colors.textSecondary,
+    fontSize: 19,
+    fontWeight: '800',
+  },
+  avatarTextActive: {
+    color: colors.accent,
+  },
+  profileIdentity: {
+    flex: 1,
+    gap: 2,
+  },
 });

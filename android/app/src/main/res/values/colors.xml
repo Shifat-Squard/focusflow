@@ -12,4 +12,7 @@
     <color name="ff_long_break">#C4B5FD</color>
     <color name="ff_memorize">#FBBF24</color>
     <color name="ff_danger">#F87171</color>
+    <color name="ff_v2_splash_bg">#080412</color>
+    <color name="ff_v2_violet">#8B5CF6</color>
+    <color name="ff_v2_amber">#FBBF24</color>
 </resources>
