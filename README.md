@@ -20,21 +20,6 @@ Focus & active-recall timer built with **Expo (React Native 0.79)**, **TypeScrip
 
 Install the downloaded `.apk` directly on your Android phone (no Metro server or unzipping required).
 
-## Build from Source (GitHub Actions)
-
-1. Optional Supabase sync: add `EXPO_PUBLIC_SUPABASE_URL` and `EXPO_PUBLIC_SUPABASE_ANON_KEY` in **Settings → Secrets and variables → Actions**, and run [`supabase/migrations/20261220000000_init_focusflow.sql`](supabase/migrations/20261220000000_init_focusflow.sql) in Supabase SQL Editor.
-2. Push to `main` or open [**Actions**](https://github.com/Shifat-Squard/focusflow/actions) → **Build Android APK** → **Run workflow**.
-
-## Local Development
-
-```bash
-cp .env.example .env
-npm install --legacy-peer-deps
-npm run typecheck
-npx expo prebuild --clean --platform android
-npx expo run:android
-```
-
 ## Developer & Community
 
 - **Developer:** Syed Ahmad Shifat
